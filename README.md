@@ -2,7 +2,7 @@
 
 Individual project in the course *Statistical Programming and Machine Learning* (unsupervised learning).
 
-**Live app:** [YOUR-APP-LINK](YOUR-APP-LINK)
+**Live app:** [https://customer-complaint-case-types.streamlit.app/]
 
 ## Problem
 

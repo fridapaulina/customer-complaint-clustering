@@ -7,30 +7,12 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-RESOURCES = Path(__file__).parent / "resurser"
+RESOURCES = Path(__file__).parent / "resources"
 ACCENT = "#1F6F78"
 GREY = "#B8C4CA"
 RED = "#C0392B"
 
 st.set_page_config(page_title="Customer Complaint Case Types", page_icon="📨", layout="wide")
-
-# ---------- Translations (the model was trained with Swedish cluster names) ----------
-NAMES = {
-    "Bedrägeri och stängda bankkonton": "Fraud and closed bank accounts",
-    "Spärrade eller försvunna pengar": "Frozen or missing funds",
-    "Bristande ärendehantering": "Poor case handling",
-    "Obehöriga kortdebiteringar": "Unauthorized card charges",
-    "Juridiska hänvisningar och mallbrev": "Legal citations and template letters",
-    "Ifrågasatta inkassokrav": "Disputed debt collection",
-    "Sena betalningar och saldo": "Late payments and balances",
-    "Räntor och lånevillkor": "Interest rates and loan terms",
-    "Inkasso på kreditupplysningen": "Collections on credit reports",
-    "Bolån: escrow och utmätning": "Mortgages: escrow and foreclosure",
-    "Billån och återtagna bilar": "Auto loans and repossessions",
-    "Felaktig kreditupplysning och identitetsstöld": "Credit report errors and identity theft",
-    "Checkar och spärrade insättningar": "Checks and held deposits",
-    "Avgifter och övertrassering": "Fees and overdrafts",
-}
 
 DESCRIPTIONS = {
     "Fraud and closed bank accounts": "Bank accounts closed by the bank or opened fraudulently, and fraud on checking or savings accounts.",
@@ -61,7 +43,7 @@ PRODUCT_SHORT = {
 }
 
 
-# ---------- Preprocessing (same as in 01_eda.ipynb) ----------
+# ---------- Preprocessing (same as clean_text() in notebooks/functions.py) ----------
 def clean_text(t):
     t = t.lower()
     t = re.sub(r"\bx{2,}\b", " ", t)       # masking (XXXX)
@@ -71,25 +53,23 @@ def clean_text(t):
     return t
 
 
-# ---------- Load model and data ----------
+# ---------- Load model and data (created by notebooks/02_kmeans.ipynb) ----------
 @st.cache_resource
 def load_model():
     vec = joblib.load(RESOURCES / "tfidf.joblib")
     lsa = joblib.load(RESOURCES / "lsa.joblib")
     km = joblib.load(RESOURCES / "kmeans14.joblib")
-    cluster_names = {k: NAMES[v] for k, v in joblib.load(RESOURCES / "klusternamn.joblib").items()}
-    keywords = {NAMES[k]: v for k, v in joblib.load(RESOURCES / "nyckelord.joblib").items()}
+    cluster_names = joblib.load(RESOURCES / "cluster_names.joblib")
+    keywords = joblib.load(RESOURCES / "keywords.joblib")
     return vec, lsa, km, cluster_names, keywords
 
 
 @st.cache_data
 def load_data():
-    agg = pd.read_parquet(RESOURCES / "aggregat.parquet")
-    agg["case_type"] = agg["arendetyp"].map(NAMES)
-    examples = pd.read_parquet(RESOURCES / "exempel.parquet")
-    examples["case_type"] = examples["arendetyp"].map(NAMES)
-    examples_lsa = np.load(RESOURCES / "exempel_lsa.npy")
-    return agg, examples, examples_lsa
+    summary = pd.read_parquet(RESOURCES / "summary.parquet")
+    examples = pd.read_parquet(RESOURCES / "examples.parquet")
+    examples_lsa = np.load(RESOURCES / "examples_lsa.npy")
+    return summary, examples, examples_lsa
 
 
 def style(fig, height=480):
@@ -107,11 +87,11 @@ def style(fig, height=480):
 
 
 vec, lsa, km, cluster_names, keywords = load_model()
-agg, examples, examples_lsa = load_data()
+summary, examples, examples_lsa = load_data()
 
-per_type = agg.groupby("case_type")[["antal", "fick_hjalp"]].sum()
-per_type["help_rate"] = per_type["fick_hjalp"] / per_type["antal"]
-average = agg["fick_hjalp"].sum() / agg["antal"].sum()
+per_type = summary.groupby("case_type")[["complaints", "received_relief"]].sum()
+per_type["relief_rate"] = per_type["received_relief"] / per_type["complaints"]
+average = summary["received_relief"].sum() / summary["complaints"].sum()
 
 # ---------- Header ----------
 st.title("Customer Complaint Case Types")
@@ -145,10 +125,10 @@ with tab_classify:
             st.warning("Please write at least ten words. The model was trained on complaints with at least ten words.")
         else:
             vector = lsa.transform(vec.transform([cleaned]))
-            order = km.transform(vector)[0].argsort()
+            order = km.transform(vector)[0].argsort()     # distance to each cluster centre
             case_type = cluster_names[order[0]]
             runner_up = cluster_names[order[1]]
-            rate = per_type.loc[case_type, "help_rate"]
+            rate = per_type.loc[case_type, "relief_rate"]
 
             with st.container(border=True):
                 st.caption("CASE TYPE")
@@ -170,58 +150,56 @@ with tab_classify:
         candidates = [i for i in similarity.argsort()[::-1] if similarity[i] < 0.999][:3]
         for i in candidates:
             row = examples.iloc[i]
-            helped = "✅ received relief" if row["fick_hjalp"] == 1 else "❌ no relief"
+            helped = "✅ received relief" if row["received_relief"] == 1 else "❌ no relief"
             with st.expander(f"{row['case_type']}  ·  {row['Product']}  ·  {helped}  ·  similarity {similarity[i]:.2f}"):
                 st.write(row["Consumer complaint narrative"][:2000])
 
 # ---------- Tab 2: overview ----------
 with tab_overview:
     c1, c2 = st.columns(2)
-    products = c1.multiselect("Product", sorted(agg["Product"].unique()), placeholder="All products")
+    products = c1.multiselect("Product", sorted(summary["Product"].unique()), placeholder="All products")
     company_list = (
         ["All companies"]
-        + sorted(f for f in agg["foretag"].unique() if f != "Övriga")
+        + sorted(c for c in summary["company"].unique() if c != "Other companies")
         + ["Other companies"]
     )
     company = c2.selectbox("Company", company_list)
 
-    data = agg
+    data = summary
     if products:
         data = data[data["Product"].isin(products)]
-    if company == "Other companies":
-        data = data[data["foretag"] == "Övriga"]
-    elif company != "All companies":
-        data = data[data["foretag"] == company]
+    if company != "All companies":
+        data = data[data["company"] == company]
 
     if data.empty:
         st.info("No complaints for this selection.")
     else:
         m1, m2, m3 = st.columns(3)
         with m1.container(border=True):
-            st.metric("Complaints", f"{data['antal'].sum():,}")
+            st.metric("Complaints", f"{data['complaints'].sum():,}")
         with m2.container(border=True):
-            st.metric("Share who received relief", f"{data['fick_hjalp'].sum() / data['antal'].sum():.1%}")
+            st.metric("Share who received relief", f"{data['received_relief'].sum() / data['complaints'].sum():.1%}")
         with m3.container(border=True):
             st.metric("Case types in selection", data["case_type"].nunique())
 
-        type_data = data.groupby("case_type")[["antal", "fick_hjalp"]].sum().reset_index()
-        type_data["rate"] = type_data["fick_hjalp"] / type_data["antal"]
+        type_data = data.groupby("case_type")[["complaints", "received_relief"]].sum().reset_index()
+        type_data["rate"] = type_data["received_relief"] / type_data["complaints"]
 
         g1, g2 = st.columns(2)
 
         # Complaints per case type
-        fig = px.bar(type_data.sort_values("antal"), x="antal", y="case_type", orientation="h",
+        fig = px.bar(type_data.sort_values("complaints"), x="complaints", y="case_type", orientation="h",
                      title="Complaints per case type")
         fig.update_traces(marker_color=ACCENT, hovertemplate="%{y}<br>%{x:,} complaints<extra></extra>")
         fig.update_layout(xaxis_title=None, yaxis_title=None)
         g1.plotly_chart(style(fig))
 
         # Relief rate, coloured above/below average
-        show = type_data[type_data["antal"] >= 30].sort_values("rate").copy()
+        show = type_data[type_data["complaints"] >= 30].sort_values("rate").copy()
         show["vs_average"] = np.where(show["rate"] >= average, "Above average", "Below average")
         fig = px.bar(show, x="rate", y="case_type", orientation="h", color="vs_average",
                      color_discrete_map={"Above average": ACCENT, "Below average": GREY},
-                     custom_data=["antal"], title="Share who received relief, per case type")
+                     custom_data=["complaints"], title="Share who received relief, per case type")
         fig.update_traces(hovertemplate="%{y}<br>%{x:.1%} received relief<br>%{customdata[0]:,} complaints<extra></extra>")
         fig.add_vline(x=average, line_dash="dash", line_color=RED,
                       annotation_text=f"Average {average:.0%}", annotation_position="top")
@@ -233,15 +211,13 @@ with tab_overview:
 
         # Heatmap: case type x product
         st.markdown("#### Relief rate by case type and product")
-        st.caption(
-            "The case type matters even within the same product. Cells with fewer than 50 complaints are left empty."
-        )
-        heat = data.groupby(["case_type", "Product"])[["antal", "fick_hjalp"]].sum().reset_index()
-        heat = heat[heat["antal"] >= 50]
+        st.caption("The case type matters even within the same product. Cells with fewer than 50 complaints are left empty.")
+        heat = data.groupby(["case_type", "Product"])[["complaints", "received_relief"]].sum().reset_index()
+        heat = heat[heat["complaints"] >= 50]
         if heat.empty:
             st.info("Too few complaints in this selection to show the heatmap.")
         else:
-            heat["rate"] = heat["fick_hjalp"] / heat["antal"]
+            heat["rate"] = heat["received_relief"] / heat["complaints"]
             heat["product"] = heat["Product"].map(PRODUCT_SHORT)
             pivot = heat.pivot(index="case_type", columns="product", values="rate")
             fig = px.imshow(pivot, text_auto=".0%", aspect="auto",
@@ -256,15 +232,15 @@ with tab_overview:
         selected = st.multiselect(
             "Select case types",
             sorted(type_data["case_type"]),
-            default=list(type_data.nlargest(3, "antal")["case_type"]),
+            default=list(type_data.nlargest(3, "complaints")["case_type"]),
         )
         if selected:
             trend = (
                 data[data["case_type"].isin(selected)]
-                .groupby(["manad", "case_type"])["antal"].sum()
+                .groupby(["month", "case_type"])["complaints"].sum()
                 .reset_index()
             )
-            fig = px.line(trend, x="manad", y="antal", color="case_type", markers=True,
+            fig = px.line(trend, x="month", y="complaints", color="case_type", markers=True,
                           color_discrete_sequence=px.colors.qualitative.Safe)
             fig.update_traces(hovertemplate="%{x|%b %Y}<br>%{y:,} complaints<extra></extra>")
             fig.update_yaxes(rangemode="tozero")
@@ -276,22 +252,16 @@ with tab_about:
     st.markdown("#### The 14 case types")
     st.caption("Sorted by number of complaints. The arrow shows the relief rate compared with the average for all complaints.")
 
-    order_types = per_type.sort_values("antal", ascending=False).index
     columns = st.columns(2, gap="medium")
-
-    for n, case_type in enumerate(order_types):
-        rate = per_type.loc[case_type, "help_rate"]
+    for n, case_type in enumerate(per_type.sort_values("complaints", ascending=False).index):
+        rate = per_type.loc[case_type, "relief_rate"]
         with columns[n % 2].container(border=True):
             st.markdown(f"**{case_type}**")
             st.write(DESCRIPTIONS[case_type])
             st.markdown(" ".join(f"`{w}`" for w in keywords[case_type][:6]))
             k1, k2 = st.columns(2)
-            k1.metric("Complaints", f"{per_type.loc[case_type, 'antal']:,}")
-            k2.metric(
-                "Received relief",
-                f"{rate:.0%}",
-                f"{(rate - average) * 100:+.1f} pp vs. average",
-            )
+            k1.metric("Complaints", f"{per_type.loc[case_type, 'complaints']:,}")
+            k2.metric("Received relief", f"{rate:.0%}", f"{(rate - average) * 100:+.1f} pp vs. average")
 
     with st.expander("How does the model work?", expanded=True):
         st.markdown(
